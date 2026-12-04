@@ -74,6 +74,12 @@ An exit status of `130` from the helper (cancelled picker) returns you to the li
 
 Because `s`/`c`/`t`/`p`/`n`/`x`/`X`/`R`/`i` are action keys they don't type-to-filter the fzf query — fine for a short list. The key legend at the top **wraps onto extra rows on narrow terminals** instead of truncating.
 
+## Machine-prefixed session names
+
+tmux session names can carry a machine prefix, e.g. `mac_<project>` and `evo_<project>`, so sessions started on different machines are distinguishable. The prefix comes from your launcher (such as a `cproj` helper), not from claude-dash: without a helper, `n` names the new tmux session after the registry name as-is.
+
+Prefixed names keep working with `n` because registry projects are matched **by path, not by session name**: a project counts as already open when the cwd of a live or dormant row equals the project path or lies under it. The session name plays no part in that check.
+
 ## Columns
 
 - **STAT** — live status read straight from each session's state file, shown as a colour-coded [Nerd Font](https://www.nerdfonts.com/) icon (ASCII stand-in in parentheses, as used in the mockup above):
