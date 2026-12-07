@@ -20,6 +20,11 @@ if [[ -z "$CPROJ" ]]; then
     if [[ -x "$_c" ]]; then CPROJ="$_c"; break; fi
   done
 fi
+# Remote runners: name<TAB>ssh_host<TAB>list_command<TAB>attach_program per line.
+# claude-dash-poll.sh fills the cache; this script only ever reads it.
+REMOTES_FILE="${CLAUDE_DASH_REMOTES:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-dash/remotes.tsv}"
+REMOTE_CACHE="${CLAUDE_DASH_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-dash}"
+REMOTE_STALE="${CLAUDE_DASH_REMOTE_STALE:-45}"
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
 # ── palette (hoisted for future theming; blue/amber family, NOT a re-theme) ──
@@ -326,6 +331,42 @@ fi
 
 # ── enumerate sessions ────────────────────────────────────────────────────────
 
+# remote_rows: 13-field rows from the poller cache, one file per runner. Reads
+# local files only. Every cache field is data: name validated, epochs numeric,
+# non-printable bytes stripped. A cache older than REMOTE_STALE seconds is shown
+# dim with its age.
+remote_rows() {
+  [[ -f "$REMOTES_FILE" ]] || return 0
+  local rname _h _c _a cache mt now age stale label name created act att lastact sortkey disp out=""
+  now=${_NOW:-$(date +%s)}
+  while IFS=$'\t' read -r rname _h _c _a || [[ -n "$rname" ]]; do
+    [[ -z "$rname" || "$rname" == \#* ]] && continue
+    [[ "$rname" =~ ^[a-z0-9-]{1,20}$ ]] || continue
+    cache="$REMOTE_CACHE/remote-$rname.tsv"
+    [[ -f "$cache" ]] || continue
+    mt=$(stat -f %m "$cache" 2>/dev/null || stat -c %Y "$cache" 2>/dev/null || echo "")
+    [[ "$mt" =~ ^[0-9]+$ ]] || continue
+    age=$(( now - mt )); (( age < 0 )) && age=0
+    stale=0; (( age > REMOTE_STALE )) && stale=1
+    while IFS=$'\t' read -r label name created act att _extra || [[ -n "$label" ]]; do
+      label=$(printf '%s' "$label" | LC_ALL=C tr -cd '[:print:]')
+      name=$(printf '%s' "$name" | LC_ALL=C tr -cd '[:print:]')
+      [[ -n "$att" && "$name" =~ ^[A-Za-z0-9_.-]{1,80}$ && "$label" =~ ^[A-Za-z0-9_.-]{1,40}$ ]] || continue
+      [[ "$created" =~ ^[0-9]+$ && "$act" =~ ^[0-9]+$ ]] || continue
+      if (( stale )); then
+        lastact="stale $(_NOW=$now elapsed_human "$mt")"; sortkey=5
+        disp="${C_IDLE_ROW}${name}${C_RESET}"
+      else
+        lastact=$(_NOW=$now elapsed_human "$act"); sortkey=3
+        disp="$name"
+      fi
+      out="${out} 	-	${name}	(${rname}:${label})	${lastact}	${sortkey}	REMOTE|${rname}|${name}	-	-	-	-	${act}	${disp}
+"
+    done < "$cache"
+  done < "$REMOTES_FILE"
+  printf '%s' "$out"
+}
+
 enumerate_sessions() {
   local mode="${1:-status}"
   local rows="" row live_sids="" app_pids=""
@@ -586,6 +627,8 @@ enumerate_sessions() {
     project)  sortargs="-k3,3" ;;            # project name A-Z (field 3)
     *)        sortargs="-k6,6n -k12,12rn" ;; # status priority then recent (default)
   esac
+  rows="${rows}$(remote_rows)
+"
   printf '%s' "$rows" | grep -v '^$' | sort -t$'\t' $sortargs
 }
 
@@ -699,6 +742,7 @@ id_preview() {
 forget_session() {
   local line="$1" jump sid tmp mode
   jump=$(printf '%s' "$line" | cut -f7)
+  if [[ "$jump" == REMOTE\|* ]]; then printf ' remote row: Enter attaches '; return 0; fi
   if [[ "$jump" != RESUME\|* ]]; then printf ' X forgets dormant rows only '; return 0; fi
   sid=$(printf '%s' "$line" | cut -f11)
   if [[ -z "$sid" || "$sid" == "-" || ! "$sid" =~ ^[A-Za-z0-9-]+$ || ! -f "$NAMES_FILE" ]]; then
@@ -726,6 +770,10 @@ preview_session() {
   local line="$1"
   local glyph ctx proj target lastact sortkey jump waiting pid cwd sid
   IFS=$'\t' read -r glyph ctx proj target lastact sortkey jump waiting pid cwd sid actepoch <<< "$line"
+  if [[ "$jump" == REMOTE\|* ]]; then
+    printf 'remote session %s\nrunner %s, last activity %s\nEnter attaches in a new tmux window.\n' "$proj" "$target" "$lastact"
+    return 0
+  fi
 
   # status_color matches the row's status hue (D-PREVIEW: color-matched Status
   # line). glyph_plain uses the same status_icon() source of truth as the
@@ -818,6 +866,7 @@ preview_session() {
 kill_session() {
   local line="$1" jump sess cur sid cwd lockmsg=""
   jump=$(printf '%s' "$line" | cut -f7)
+  if [[ "$jump" == REMOTE\|* ]]; then printf ' remote row: Enter attaches '; return 0; fi
   if [[ "$jump" == NEW\|* ]]; then printf ' new row: press Enter to open '; return 0; fi
   if [[ "$jump" == RESUME\|* ]]; then printf ' z row — press Enter to resume (x only sleeps live) '; return 0; fi
   if [[ "$jump" == "-" || -z "$jump" ]]; then printf ' no tmux pane — nothing to sleep '; return 0; fi
@@ -1096,8 +1145,8 @@ build_header() {
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
-export -f elapsed_human ctx_gauge context_pct model_label mainchain_usage_line transcript_file transcript_mtime pane_lookup bg_instance build_row preview_session enumerate_sessions kill_session list_new_projects new_label names_lock names_unlock forget_session doctor_check build_header pack_groups
-export SESSIONS_DIR PROJECTS_DIR TTY_MAP_FILE NAMES_FILE NAMES_LOCK REGISTRY_FILE
+export -f remote_rows elapsed_human ctx_gauge context_pct model_label mainchain_usage_line transcript_file transcript_mtime pane_lookup bg_instance build_row preview_session enumerate_sessions kill_session list_new_projects new_label names_lock names_unlock forget_session doctor_check build_header pack_groups
+export REMOTES_FILE REMOTE_CACHE REMOTE_STALE SESSIONS_DIR PROJECTS_DIR TTY_MAP_FILE NAMES_FILE NAMES_LOCK REGISTRY_FILE
 
 if [[ "${1:-}" == "--list" ]]; then
   if [[ "${2:-}" == "new" ]]; then list_new_projects; else enumerate_sessions "${2:-status}"; fi
@@ -1243,7 +1292,7 @@ jump=$(printf '%s' "$sel" | cut -f7)
 if [[ "$action" == pick ]]; then
   p_cwd=$(printf '%s' "$sel" | cut -f10)
   p_name=$(printf '%s' "$sel" | cut -f3)
-  case "$jump" in RESUME\|*|NEW\|*|-|'') ;; *) p_name="${jump%%|*}" ;; esac   # live row: its tmux session
+  case "$jump" in RESUME\|*|NEW\|*|REMOTE\|*|-|'') ;; *) p_name="${jump%%|*}" ;; esac   # live row: its tmux session
   [[ -d "$p_cwd" ]] || { echo "no directory for this row" >&2; exit 0; }
   [[ -n "$p_name" && "$p_name" != -* ]] || p_name="${p_cwd##*/}"
   if [[ -n "$CPROJ" ]]; then
@@ -1290,6 +1339,22 @@ if [[ "$jump" == RESUME\|* ]]; then
   tmux new-session -d -s "$r_name" -c "$r_cwd" -n claude
   tmux send-keys -t "$r_name:claude" "claude --resume $r_sid" C-m
   exec tmux switch-client -t "$r_name"
+fi
+
+# REMOTE row -> attach through the runner's attach program from the local
+# remotes.tsv. Both fields are re-validated and the session is one argv element.
+if [[ "$jump" == REMOTE\|* ]]; then
+  IFS='|' read -r _ m_runner m_sess <<< "$jump"
+  [[ "$m_runner" =~ ^[a-z0-9-]{1,20}$ && "$m_sess" =~ ^[A-Za-z0-9_.-]{1,80}$ ]] || { echo "bad remote row" >&2; exit 0; }
+  m_prog=""
+  if [[ -f "$REMOTES_FILE" ]]; then
+    while IFS=$'\t' read -r m_n _ _ m_a || [[ -n "$m_n" ]]; do
+      if [[ "$m_n" == "$m_runner" ]]; then m_prog="$m_a"; break; fi
+    done < "$REMOTES_FILE"
+  fi
+  [[ -n "$m_prog" ]] || { echo "no attach program for runner $m_runner" >&2; exit 0; }
+  read -ra m_cmd <<< "$m_prog"
+  exec "${m_cmd[@]}" "$m_sess"
 fi
 
 [[ "$jump" == "-" || -z "$jump" ]] && { echo "no tmux pane for this session" >&2; exit 0; }

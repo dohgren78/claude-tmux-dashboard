@@ -171,3 +171,19 @@ The dashboard is stateless except for one file: **`~/.claude/.claude-dash-slept`
 ## License
 
 [MIT](./LICENSE) — no warranty, use at your own risk.
+
+## Remote runners
+
+Sessions running on another machine can appear in the same list. Nothing is hard-coded: runners come from `~/.config/claude-dash/remotes.tsv` (override with `CLAUDE_DASH_REMOTES`), one per line, tab-separated:
+
+```
+# name   ssh_host   list_command   attach_program
+myrunner	myrunner	/path/to/session-list	/path/to/attach-tool
+```
+
+- `name` matches `[a-z0-9-]{1,20}`. `attach_program` may hold several words; the session name is appended as the last argument.
+- `list_command` runs on the host and prints one line per session: `label<TAB>name<TAB>created_epoch<TAB>activity_epoch<TAB>attached`.
+- `claude-dash-poll.sh` (run it from cron or a launchd/systemd timer every ~15 s) runs each list command over ssh with ControlMaster reuse, a 4 s connect timeout and a 20 s kill timer, then writes `~/.cache/claude-dash/remote-<name>.tsv` (override `CLAUDE_DASH_CACHE`). On failure the old file stays.
+- `claude-dash.sh` only reads that cache and never opens a network connection. A snapshot older than `CLAUDE_DASH_REMOTE_STALE` seconds (default 45) is shown dim with `stale <age>`.
+- Enter on a remote row runs the attach program with the session name. Remote rows cannot be slept or forgotten.
+- Cache lines are treated as data: names are validated, epochs must be numeric, anything non-printable is dropped.
