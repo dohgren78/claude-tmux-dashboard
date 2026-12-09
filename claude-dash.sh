@@ -337,8 +337,9 @@ fi
 # dim with its age.
 remote_rows() {
   [[ -f "$REMOTES_FILE" ]] || return 0
-  local rname _h _c _a cache mt now age stale label name created act att lastact sortkey disp out=""
+  local rname _h _c _a cache mt now age stale label name created act att lastact sortkey disp out="" rcolor glyph rgauge
   now=${_NOW:-$(date +%s)}
+  rgauge=$(ctx_gauge "-")
   while IFS=$'\t' read -r rname _h _c _a || [[ -n "$rname" ]]; do
     [[ -z "$rname" || "$rname" == \#* ]] && continue
     [[ "$rname" =~ ^[a-z0-9-]{1,20}$ ]] || continue
@@ -354,13 +355,15 @@ remote_rows() {
       [[ -n "$att" && "$name" =~ ^[A-Za-z0-9_.-]{1,80}$ && "$label" =~ ^[A-Za-z0-9_.-]{1,40}$ ]] || continue
       [[ "$created" =~ ^[0-9]+$ && "$act" =~ ^[0-9]+$ ]] || continue
       if (( stale )); then
-        lastact="stale $(_NOW=$now elapsed_human "$mt")"; sortkey=5
-        disp="${C_IDLE_ROW}${name}${C_RESET}"
+        lastact="stale $(_NOW=$now elapsed_human "$mt")"; sortkey=5; rcolor="$C_IDLE_ROW"
       else
-        lastact=$(_NOW=$now elapsed_human "$act"); sortkey=3
-        disp="$name"
+        lastact=$(_NOW=$now elapsed_human "$act"); sortkey=3; rcolor=""
       fi
-      out="${out} 	-	${name}	(${rname}:${label})	${lastact}	${sortkey}	REMOTE|${rname}|${name}	-	-	-	-	${act}	${disp}
+      # Same padded columns as local rows (CTX% MODEL │ PROJECT │ TARGET │ LAST);
+      # a remote row has no ctx or model data, so those read "-".
+      printf -v disp '%-4s %-10.10s │ %-20.20s │ %-20.20s │ %-4s' "-" "-" "$name" "${rname}:${label}" "$lastact"
+      glyph="${rcolor}${C_DIM}↗${C_RESET}"
+      out="${out}${glyph}	-	${name}	(${rname}:${label})	${lastact}	${sortkey}	REMOTE|${rname}|${name}	-	-	-	-	${act}	${glyph} ${rgauge} ${rcolor}${disp}${C_RESET}
 "
     done < "$cache"
   done < "$REMOTES_FILE"
