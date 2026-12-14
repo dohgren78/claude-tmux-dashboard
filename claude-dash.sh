@@ -1279,6 +1279,7 @@ if [[ "$action" == id ]]; then
     i_cwd=$([[ -n "$i_tf" ]] && grep -m1 -o '"cwd":"[^"]*"' "$i_tf" | sed 's/^"cwd":"//; s/"$//' || true)
     [[ -d "$i_cwd" ]] || { echo "no transcript with a usable cwd for $i_sid" >&2; back_to_list 1; }
     i_name="${i_cwd##*/}-${i_sid:0:6}"
+    i_name="${i_name//[.:]/_}"   # tmux turns . and : in a session name into _; match it or the targets below miss
     tmux has-session -t "=$i_name" 2>/dev/null || {
       tmux new-session -d -s "$i_name" -c "$i_cwd" -n claude
       tmux send-keys -t "$i_name:claude" "claude --resume $i_sid" C-m
