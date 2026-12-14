@@ -1202,7 +1202,7 @@ build_header
 # the label — it stays at this initial count, matching fzf's reload semantics.
 # Enumerate ONCE and reuse for both the count and fzf's initial list — this used
 # to run the whole enumeration twice per open. Reload binds re-enumerate via --list.
-rows_initial=$(enumerate_sessions status)
+rows_initial=$(enumerate_sessions status) || true   # no sessions: the grep in the pipeline exits 1; still open the (empty) list
 live_count=$(printf '%s\n' "$rows_initial" | awk -F'\t' 'NF && $6!=5' | wc -l | tr -d ' ')
 
 # fzf pipeline — Enter accepts and returns the selected line; jump happens
