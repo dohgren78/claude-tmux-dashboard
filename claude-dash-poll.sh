@@ -21,7 +21,7 @@ poll_one() {
       -o ControlMaster=auto -o ControlPath="$HOME/.ssh/cm-dash-%C" -o ControlPersist=10m \
       "$host" "$cmd" > "$tmp.raw" 2>/dev/null &
   pid=$!
-  ( sleep "$KILL_AFTER"; kill "$pid" 2>/dev/null ) &
+  ( trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep "$KILL_AFTER" & s=$!; wait "$s"; kill "$pid" 2>/dev/null ) &
   killer=$!
   wait "$pid" || rc=$?
   kill "$killer" 2>/dev/null || true

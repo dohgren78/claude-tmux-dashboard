@@ -1092,7 +1092,7 @@ build_header() {
   # tput then 80. CLAUDE_DASH_COLS overrides everything (test/debug hook).
   local raw_cols="${CLAUDE_DASH_COLS:-}"
   if [[ -z "$raw_cols" ]]; then
-    raw_cols=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+    raw_cols=$({ stty size </dev/tty; } 2>/dev/null | awk '{print $2}') || true
     [[ "$raw_cols" =~ ^[0-9]+$ ]] || raw_cols=$(tput cols 2>/dev/null || echo 80)
   fi
   [[ "$raw_cols" =~ ^[0-9]+$ ]] || raw_cols=80
