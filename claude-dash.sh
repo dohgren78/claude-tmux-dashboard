@@ -1202,13 +1202,13 @@ build_header
 # the label — it stays at this initial count, matching fzf's reload semantics.
 # Enumerate ONCE and reuse for both the count and fzf's initial list — this used
 # to run the whole enumeration twice per open. Reload binds re-enumerate via --list.
-rows_initial=$(enumerate_sessions status)
+rows_initial=$(enumerate_sessions status) || true   # no sessions: the grep in the pipeline exits 1; still open the (empty) list
 live_count=$(printf '%s\n' "$rows_initial" | awk -F'\t' 'NF && $6!=5' | wc -l | tr -d ' ')
 
 # fzf pipeline — Enter accepts and returns the selected line; jump happens
 # AFTER fzf exits / the popup closes (switch-client inside an open popup is flaky).
 sel=$(
-  { [[ -n "$rows_initial" ]] && printf '%s\n' "$rows_initial"; } \
+  { [[ -z "$rows_initial" ]] || printf '%s\n' "$rows_initial"; } \
     | fzf \
         --ansi \
         --layout=reverse \
@@ -1249,6 +1249,7 @@ if [[ "$sel" == ID$'\n'* || "$sel" == ID ]]; then action=id; sel="${sel#ID}"; se
 # instead of closing the popup. Any other failure keeps its message on screen.
 back_to_list() {
   if [[ "$1" != 130 ]]; then read -rsn1 -p "press any key to return to the list " _; fi
+  rm -f "$TTY_MAP_FILE"   # exec skips the EXIT trap
   exec "$SCRIPT_PATH"
 }
 
@@ -1265,9 +1266,10 @@ if [[ "$action" == id ]]; then
         --preview-window=down:55%:wrap:border-top \
         --bind 'enter:print-query') || back_to_list 130
   i_sid=$(printf '%s' "$i_text" | grep -oE "$UUID_RE" | head -1 || true)
-  [[ -n "$i_sid" ]] || exec "$SCRIPT_PATH"
+  [[ -n "$i_sid" ]] || { rm -f "$TTY_MAP_FILE"; exec "$SCRIPT_PATH"; }
   # Already listed (live or sleeping)? Treat it like Enter on that row.
   i_row=$(enumerate_sessions status | awk -F'\t' -v s="$i_sid" '$11==s' | head -1 || true)
+  rm -f "$TTY_MAP_FILE"   # last reader is done; the exec paths below skip the EXIT trap
   if [[ -n "$i_row" && "$(printf '%s' "$i_row" | cut -f7)" != "-" ]]; then
     sel="$i_row"; action=""
   else
@@ -1279,6 +1281,7 @@ if [[ "$action" == id ]]; then
     i_cwd=$([[ -n "$i_tf" ]] && grep -m1 -o '"cwd":"[^"]*"' "$i_tf" | sed 's/^"cwd":"//; s/"$//' || true)
     [[ -d "$i_cwd" ]] || { echo "no transcript with a usable cwd for $i_sid" >&2; back_to_list 1; }
     i_name="${i_cwd##*/}-${i_sid:0:6}"
+    i_name="${i_name//[.:]/_}"   # tmux turns . and : in a session name into _; match it or the targets below miss
     tmux has-session -t "=$i_name" 2>/dev/null || {
       tmux new-session -d -s "$i_name" -c "$i_cwd" -n claude
       tmux send-keys -t "$i_name:claude" "claude --resume $i_sid" C-m
@@ -1287,6 +1290,7 @@ if [[ "$action" == id ]]; then
   fi
 fi
 
+rm -f "$TTY_MAP_FILE"   # no reader left; the exec paths below skip the EXIT trap
 jump=$(printf '%s' "$sel" | cut -f7)
 
 # R → choose a past conversation of the selected row's project and open it in its
