@@ -1208,7 +1208,7 @@ live_count=$(printf '%s\n' "$rows_initial" | awk -F'\t' 'NF && $6!=5' | wc -l | 
 # fzf pipeline — Enter accepts and returns the selected line; jump happens
 # AFTER fzf exits / the popup closes (switch-client inside an open popup is flaky).
 sel=$(
-  { [[ -n "$rows_initial" ]] && printf '%s\n' "$rows_initial"; } \
+  { [[ -z "$rows_initial" ]] || printf '%s\n' "$rows_initial"; } \
     | fzf \
         --ansi \
         --layout=reverse \
