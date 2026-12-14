@@ -1249,6 +1249,7 @@ if [[ "$sel" == ID$'\n'* || "$sel" == ID ]]; then action=id; sel="${sel#ID}"; se
 # instead of closing the popup. Any other failure keeps its message on screen.
 back_to_list() {
   if [[ "$1" != 130 ]]; then read -rsn1 -p "press any key to return to the list " _; fi
+  rm -f "$TTY_MAP_FILE"   # exec skips the EXIT trap
   exec "$SCRIPT_PATH"
 }
 
@@ -1265,9 +1266,10 @@ if [[ "$action" == id ]]; then
         --preview-window=down:55%:wrap:border-top \
         --bind 'enter:print-query') || back_to_list 130
   i_sid=$(printf '%s' "$i_text" | grep -oE "$UUID_RE" | head -1 || true)
-  [[ -n "$i_sid" ]] || exec "$SCRIPT_PATH"
+  [[ -n "$i_sid" ]] || { rm -f "$TTY_MAP_FILE"; exec "$SCRIPT_PATH"; }
   # Already listed (live or sleeping)? Treat it like Enter on that row.
   i_row=$(enumerate_sessions status | awk -F'\t' -v s="$i_sid" '$11==s' | head -1 || true)
+  rm -f "$TTY_MAP_FILE"   # last reader is done; the exec paths below skip the EXIT trap
   if [[ -n "$i_row" && "$(printf '%s' "$i_row" | cut -f7)" != "-" ]]; then
     sel="$i_row"; action=""
   else
@@ -1288,6 +1290,7 @@ if [[ "$action" == id ]]; then
   fi
 fi
 
+rm -f "$TTY_MAP_FILE"   # no reader left; the exec paths below skip the EXIT trap
 jump=$(printf '%s' "$sel" | cut -f7)
 
 # R → choose a past conversation of the selected row's project and open it in its
