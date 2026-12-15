@@ -789,7 +789,7 @@ preview_session() {
     3) status_word="idle"    ; glyph_plain=$(status_icon idle)    ; status_color="$C_IDLE"  ;;
     6) status_word="not started - Enter opens it (cproj if on PATH)" ; glyph_plain=$(status_icon new) ; status_color="$C_DIM" ;;
     5) status_word="dormant — press Enter to resume (claude --resume)" ; glyph_plain=$(status_icon dormant) ; status_color="$C_DIM"  ;;
-    *) status_word="unknown" ; glyph_plain=$(status_icon)         ; status_color="$C_RESET" ;;
+    *) status_word="unknown" ; glyph_plain=$(status_icon "")      ; status_color="$C_RESET" ;;
   esac
 
   local slug tf model_id preview_usage_line
