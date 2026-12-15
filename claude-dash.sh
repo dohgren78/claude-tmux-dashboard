@@ -789,7 +789,7 @@ preview_session() {
     3) status_word="idle"    ; glyph_plain=$(status_icon idle)    ; status_color="$C_IDLE"  ;;
     6) status_word="not started - Enter opens it (cproj if on PATH)" ; glyph_plain=$(status_icon new) ; status_color="$C_DIM" ;;
     5) status_word="dormant — press Enter to resume (claude --resume)" ; glyph_plain=$(status_icon dormant) ; status_color="$C_DIM"  ;;
-    *) status_word="unknown" ; glyph_plain=$(status_icon)         ; status_color="$C_RESET" ;;
+    *) status_word="unknown" ; glyph_plain=$(status_icon "")      ; status_color="$C_RESET" ;;
   esac
 
   local slug tf model_id preview_usage_line
@@ -1307,6 +1307,7 @@ if [[ "$action" == pick ]]; then
     exit 0
   fi
   p_name="${p_name}-pick"
+  p_name="${p_name//[.:]/_}"   # tmux turns . and : in a session name into _; match it or the targets below miss
   tmux has-session -t "=$p_name" 2>/dev/null || {
     tmux new-session -d -s "$p_name" -c "$p_cwd" -n claude
     tmux send-keys -t "$p_name:claude" "claude --resume" C-m
@@ -1342,6 +1343,7 @@ if [[ "$jump" == RESUME\|* ]]; then
   if [[ -n "$CPROJ" ]]; then
     exec "$CPROJ" resume "$r_name" "$r_cwd" "$r_sid"
   fi
+  r_name="${r_name//[.:]/_}"   # tmux turns . and : in a session name into _; match it or the targets below miss
   if tmux has-session -t "$r_name" 2>/dev/null; then r_name="${r_name}-${r_sid:0:6}"; fi
   tmux new-session -d -s "$r_name" -c "$r_cwd" -n claude
   tmux send-keys -t "$r_name:claude" "claude --resume $r_sid" C-m
