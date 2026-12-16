@@ -149,11 +149,11 @@ The dashboard is stateless except for one file: **`~/.claude/.claude-dash-slept`
   done
   ```
 
-- **After moving/renaming a project directory:** the transcript slug is derived from the launch cwd (`slug = cwd` with `/`→`-`), so relocating a project orphans its transcripts under the *old* slug — dormant `z` rows lose their transcript (they drop off or can't resume) and the `cwd`/model/ctx parsing breaks. A compat **symlink** makes it sharper: a session launched *via* the symlink is filed under the symlink's path-slug while its recorded `cwd` is the realpath, so resuming from the real directory looks in a slug that may not exist. Recover by realigning all three (transcript dir, slept `cwd`, name) to the new path:
+- **After moving/renaming a project directory:** the transcript slug is derived from the launch cwd (`slug = cwd` with every character other than a letter or digit, such as `/` `.` `_` or a space, turned into `-`), so relocating a project orphans its transcripts under the *old* slug — dormant `z` rows lose their transcript (they drop off or can't resume) and the `cwd`/model/ctx parsing breaks. A compat **symlink** makes it sharper: a session launched *via* the symlink is filed under the symlink's path-slug while its recorded `cwd` is the realpath, so resuming from the real directory looks in a slug that may not exist. Recover by realigning all three (transcript dir, slept `cwd`, name) to the new path:
 
   ```sh
   OLD=/old/abs/path; NEW=/new/abs/path
-  os=${OLD//\//-}; ns=${NEW//\//-}
+  os=${OLD//[!a-zA-Z0-9]/-}; ns=${NEW//[!a-zA-Z0-9]/-}
   # 1. move (merge) the transcript dir into the new slug — non-destructive
   mkdir -p ~/.claude/projects/"$ns"
   mv -n ~/.claude/projects/"$os"/*.jsonl ~/.claude/projects/"$ns"/ 2>/dev/null

@@ -134,6 +134,10 @@ mainchain_usage_line() {
     | head -1 || true
 }
 
+# Claude Code's transcript dir name for a cwd: every character that is not an
+# ASCII letter or digit becomes "-" (so /a/my.app -> -a-my-app), not just "/".
+project_slug() { local s="$1"; printf '%s' "${s//[!a-zA-Z0-9]/-}"; }
+
 # Resolve a transcript jsonl path for a given cwd + id. Exact match first
 # (id == full sessionId, the common case). Falls back to a prefix glob when
 # id is a short daemon jobId that is only the LEADING segment of the
@@ -144,7 +148,7 @@ mainchain_usage_line() {
 transcript_file() {
   local cwd="$1" id="$2"
   local slug tf cand
-  slug="${cwd//\//-}"
+  slug=$(project_slug "$cwd")
   tf="$PROJECTS_DIR/$slug/$id.jsonl"
   if [[ -f "$tf" ]]; then
     echo "$tf"
@@ -599,7 +603,7 @@ enumerate_sessions() {
       case "$seen" in *"|${nsid}|"*) continue ;; esac   # newest entry per sid wins
       seen="${seen}|${nsid}|"
       [[ $'\n'"$live_sids" == *$'\n'"$nsid"$'\n'* ]] && continue   # resumed/live now → skip (builtin; was a grep spawn per slept session)
-      nslug="${ncwd//\//-}"
+      nslug=$(project_slug "$ncwd")
       ntf="$PROJECTS_DIR/$nslug/$nsid.jsonl"
       [[ -f "$ntf" ]] || continue                        # transcript gone → can't resume
       nmt=$(stat -f %m "$ntf" 2>/dev/null || echo 0)
@@ -793,7 +797,7 @@ preview_session() {
   esac
 
   local slug tf model_id preview_usage_line
-  slug="${cwd//\//-}"
+  slug=$(project_slug "$cwd")
   tf=""
   [[ "$sid" == "-" ]] || tf=$(transcript_file "$cwd" "$sid")
 
@@ -883,7 +887,7 @@ kill_session() {
     cwd=$(printf '%s' "$line" | cut -f10)
     # claude writes the transcript on the first message; a session that never
     # had one has nothing to resume, so it gets no dormant row.
-    if [[ -n "$sid" && ! -f "$PROJECTS_DIR/${cwd//\//-}/$sid.jsonl" ]]; then
+    if [[ -n "$sid" && ! -f "$PROJECTS_DIR/$(project_slug "$cwd")/$sid.jsonl" ]]; then
       printf ' closed: %s (no conversation yet, reopen with n) ' "$sess"; return 0
     fi
     if [[ -n "$sid" ]]; then
@@ -1148,7 +1152,7 @@ build_header() {
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
-export -f remote_rows elapsed_human ctx_gauge context_pct model_label mainchain_usage_line transcript_file transcript_mtime pane_lookup bg_instance build_row preview_session enumerate_sessions kill_session list_new_projects new_label names_lock names_unlock forget_session doctor_check build_header pack_groups
+export -f project_slug remote_rows elapsed_human ctx_gauge context_pct model_label mainchain_usage_line transcript_file transcript_mtime pane_lookup bg_instance build_row preview_session enumerate_sessions kill_session list_new_projects new_label names_lock names_unlock forget_session doctor_check build_header pack_groups
 export REMOTES_FILE REMOTE_CACHE REMOTE_STALE SESSIONS_DIR PROJECTS_DIR TTY_MAP_FILE NAMES_FILE NAMES_LOCK REGISTRY_FILE
 
 if [[ "${1:-}" == "--list" ]]; then
