@@ -1369,6 +1369,7 @@ fi
 [[ "$jump" == "-" || -z "$jump" ]] && { echo "no tmux pane for this session" >&2; exit 0; }
 
 IFS='|' read -r j_sess j_win j_pane <<< "$jump"
-tmux select-window -t "$j_sess:$j_win" \; \
-     select-pane -t "$j_sess:$j_win.$j_pane" \; \
-     switch-client -t "$j_sess"
+# "=" makes the session name exact; a bare name falls back to a prefix match on another session.
+tmux select-window -t "=$j_sess:$j_win" \; \
+     select-pane -t "=$j_sess:$j_win.$j_pane" \; \
+     switch-client -t "=$j_sess"
