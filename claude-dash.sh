@@ -1344,7 +1344,7 @@ if [[ "$jump" == RESUME\|* ]]; then
     exec "$CPROJ" resume "$r_name" "$r_cwd" "$r_sid"
   fi
   r_name="${r_name//[.:]/_}"   # tmux turns . and : in a session name into _; match it or the targets below miss
-  if tmux has-session -t "$r_name" 2>/dev/null; then r_name="${r_name}-${r_sid:0:6}"; fi
+  if tmux has-session -t "=$r_name" 2>/dev/null; then r_name="${r_name}-${r_sid:0:6}"; fi   # = : exact; a bare name also matches by prefix
   tmux new-session -d -s "$r_name" -c "$r_cwd" -n claude
   tmux send-keys -t "$r_name:claude" "claude --resume $r_sid" C-m
   exec tmux switch-client -t "$r_name"
