@@ -877,7 +877,7 @@ kill_session() {
   [[ -z "$sess" ]] && { printf ' nothing to sleep '; return 0; }
   cur=$(tmux display-message -p '#{session_name}' 2>/dev/null || true)
   if [[ -n "$cur" && "$sess" == "$cur" ]]; then printf ' cannot sleep the current session (%s) ' "$sess"; return 0; fi
-  if tmux kill-session -t "$sess" 2>/dev/null; then
+  if tmux kill-session -t "=$sess" 2>/dev/null; then   # = : exact name; a bare name falls back to a prefix match on another session
     # Record sessionId -> tmux name -> cwd: the dormant 'z' list is built from this.
     sid=$(printf '%s' "$line" | cut -f11)
     cwd=$(printf '%s' "$line" | cut -f10)
