@@ -1343,6 +1343,12 @@ if [[ "$jump" == RESUME\|* ]]; then
   if [[ -n "$CPROJ" ]]; then
     exec "$CPROJ" resume "$r_name" "$r_cwd" "$r_sid"
   fi
+  # <name> and <name>-<id6> both taken (an earlier resume of this row whose session is
+  # still open): go to that session, as i does, instead of dying on "duplicate session".
+  r_base="${r_name//[.:]/_}"; r_alt="${r_base}-${r_sid:0:6}"
+  if tmux has-session -t "=$r_base" 2>/dev/null && tmux has-session -t "=$r_alt" 2>/dev/null; then
+    exec tmux switch-client -t "=$r_alt"
+  fi
   r_name="${r_name//[.:]/_}"   # tmux turns . and : in a session name into _; match it or the targets below miss
   if tmux has-session -t "$r_name" 2>/dev/null; then r_name="${r_name}-${r_sid:0:6}"; fi
   tmux new-session -d -s "$r_name" -c "$r_cwd" -n claude
