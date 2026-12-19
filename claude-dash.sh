@@ -1152,7 +1152,8 @@ export -f remote_rows elapsed_human ctx_gauge context_pct model_label mainchain_
 export REMOTES_FILE REMOTE_CACHE REMOTE_STALE SESSIONS_DIR PROJECTS_DIR TTY_MAP_FILE NAMES_FILE NAMES_LOCK REGISTRY_FILE
 
 if [[ "${1:-}" == "--list" ]]; then
-  if [[ "${2:-}" == "new" ]]; then list_new_projects; else enumerate_sessions "${2:-status}"; fi
+  # || true: with no rows the grep in enumerate_sessions exits 1; an empty list is not a failed reload
+  if [[ "${2:-}" == "new" ]]; then list_new_projects; else enumerate_sessions "${2:-status}" || true; fi
   exit 0
 fi
 
