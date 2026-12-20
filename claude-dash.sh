@@ -354,6 +354,7 @@ remote_rows() {
       name=$(printf '%s' "$name" | LC_ALL=C tr -cd '[:print:]')
       [[ -n "$att" && "$name" =~ ^[A-Za-z0-9_.-]{1,80}$ && "$label" =~ ^[A-Za-z0-9_.-]{1,40}$ ]] || continue
       [[ "$created" =~ ^[0-9]+$ && "$act" =~ ^[0-9]+$ ]] || continue
+      act=$((10#$act))   # base 10: a leading zero ("08") is otherwise read as octal and errors in elapsed_human
       if (( stale )); then
         lastact="stale $(_NOW=$now elapsed_human "$mt")"; sortkey=5; rcolor="$C_IDLE_ROW"
       else
