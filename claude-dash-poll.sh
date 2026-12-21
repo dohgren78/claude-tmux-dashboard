@@ -16,7 +16,7 @@ mkdir -p "$CACHE" "$HOME/.ssh"
 chmod 700 "$CACHE"
 
 poll_one() {
-  local name="$1" host="$2" cmd="$3" tmp="$CACHE/remote-$1.tsv.tmp" pid killer rc=0
+  local name="$1" host="$2" cmd="$3" tmp="$CACHE/remote-$1.tsv.tmp.$$" pid killer rc=0   # $$: overlapping runs must not share a temp file
   ssh -o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=5 -o ServerAliveCountMax=1 \
       -o ControlMaster=auto -o ControlPath="$HOME/.ssh/cm-dash-%C" -o ControlPersist=10m \
       "$host" "$cmd" > "$tmp.raw" 2>/dev/null &
