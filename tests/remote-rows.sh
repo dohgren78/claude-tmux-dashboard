@@ -9,6 +9,9 @@ ok()  { echo "PASS $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 
 export HOME="$T/home"; mkdir -p "$HOME/.claude/sessions"
+# No tmux server at this socket: the real one's claude panes would show up as
+# blocked rows, because the fake HOME has no session json for them.
+unset TMUX; export TMUX_TMPDIR="$T/tmux"; mkdir -p "$TMUX_TMPDIR"
 export CLAUDE_DASH_REMOTES="$T/remotes.tsv" CLAUDE_DASH_CACHE="$T/cache"
 mkdir -p "$CLAUDE_DASH_CACHE"
 printf '# comment\nr1\thost1\tlist-cmd\tattach-prog\n' > "$CLAUDE_DASH_REMOTES"

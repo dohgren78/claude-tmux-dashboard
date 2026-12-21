@@ -59,6 +59,7 @@ cd claude-tmux-dashboard
 | `X` | Forget the selected dormant row for good: removes every line for that session from the slept list. The transcript stays, so `claude --resume <id>` still works. No-op (with a label) on live and new rows. |
 | `R` (Shift+r) | Pick a past conversation of the selected row's project and open it in its own tmux session after the popup closes. With a `cproj` helper this runs `cproj resume <name> <dir>` (a picker scoped to that directory); otherwise a new `<name>-pick` session runs `claude --resume` and Claude's own picker. Works on live, dormant and new rows. `Esc` in the picker returns to the list. |
 | `i` | Open any conversation by its Claude session ID, even one the dashboard doesn't list. A screen in the dashboard's style takes the ID, or a whole pasted command line containing one (the first UUID is used), and its preview shows the project, last activity, the last prompt and whether it's running. `Enter`: if that conversation is already in a tmux pane you jump there; otherwise it resumes through `cproj resume <id>` (or a `<dir>-<id6>` tmux session at the transcript's cwd running `claude --resume <id>`). `Esc` returns to the list. |
+| `L` (Shift+l) | On a row marked `older chat`: asks, then switches that pane to the newer conversation of its project (`y`), or keeps the current one and stops flagging it (`k`). The switch uses `tmux respawn-pane -k`, keeps `--dangerously-skip-permissions` if the session had it, and only runs when the session is idle. The conversation you leave stays on disk (`R` lists it) and is not offered again. |
 | `r` | Refresh |
 
 **Optional `cproj` helper.** Nothing here requires it: without one, every action uses plain `tmux` plus `claude` / `claude --resume`. If you keep your own per-project launcher (for example one that always adds your preferred `claude` flags), name it `cproj` and the dashboard hands these actions to it:
@@ -72,7 +73,7 @@ cd claude-tmux-dashboard
 
 An exit status of `130` from the helper (cancelled picker) returns you to the list. It is looked up on `PATH`, then in `~/bin` and `~/.local/bin`, because tmux popups run with a bare `PATH`; set `CLAUDE_DASH_CPROJ` to point at it explicitly.
 
-Because `s`/`c`/`t`/`p`/`n`/`x`/`X`/`R`/`i` are action keys they don't type-to-filter the fzf query — fine for a short list. The key legend at the top **wraps onto extra rows on narrow terminals** instead of truncating.
+Because `s`/`c`/`t`/`p`/`n`/`x`/`X`/`R`/`L`/`i` are action keys they don't type-to-filter the fzf query — fine for a short list. The key legend at the top **wraps onto extra rows on narrow terminals** instead of truncating.
 
 ## Columns
 
@@ -81,12 +82,20 @@ Because `s`/`c`/`t`/`p`/`n`/`x`/`X`/`R`/`i` are action keys they don't type-to-f
   - `>` **busy** (Claude working)
   - `&` **bg-shell** — live session with a background shell running (Claude reports `status: "shell"`)
   - `.` **idle**
+  - `!` **blocked** — a tmux pane that runs `claude` but has no session yet, because it stopped at a prompt before starting: "Trust this folder?" after a restore, a login, the `--resume` picker. Claude registers a session only once it is up, so without this row the pane would just be missing from the list. Listed first; LAST names the prompt, the preview shows the pane's screen, `Enter` jumps there and `x` closes the tmux session.
   - `z` **dormant** — a session you slept with `x`. Listed below the live ones; **Enter resumes that exact conversation** (`claude --resume <sessionId>`).
 - **CTX%** — context-window fill as a colour-graded gauge bar (`▁▃▅▇`, green → amber → red) plus the number. Window-aware (÷200k, or ÷1M for 1M-window models), capped at 99%. Read from the transcript's last **main-chain** token-usage record (sub-agent usage lines are skipped so a spawned Haiku/other-model agent can't mislabel the session).
 - **MODEL** — the active model, derived from the session's transcript: `claude-<family>-<major>-<minor>` ids read as `Opus 5.5`, `Sonnet 5.5`, `Haiku 4.5` and so on, so new releases need no code change.
 - **PROJECT** — the project (cwd basename). Sessions running in the **Claude Desktop app** (not in tmux) get an `(app)` tag, so they don't look like a duplicate of a tmux session in the same folder. The name is cut to 14 characters to keep the tag visible.
 - **TARGET** — the tmux `session:window.pane` to jump to, or `Claude Desktop` for an app session (no pane to jump to; switch to the Claude app instead). May instead show a diagnostic marker (see [Daemon-aware merge](#daemon-aware-merge)): `detached`, `unlinked?`, or `ambiguous?`.
-- **LAST** — time since last activity.
+- **LAST** — time since the last reply in the conversation. Not the transcript's modification time: resuming a conversation appends bookkeeping lines, so after a restore every session would read as active just now.
+- **Notes after LAST:**
+  - `older chat` — when this session started, another interactive conversation of the same project had been active more recently. That is what a restore from an out-of-date session map looks like. The preview names the newer conversation and `L` switches to it. Conversations that are live in another session, that you slept with `x` or left with `L`, and headless `claude -p` runs don't count. Resuming an older conversation on purpose (`R`, `i`) also gets the note; `L` then `k` clears it.
+  - `v2.1.x` — the session runs a different Claude Code build than the one installed (read off the `claude` launcher symlink), so it has not been restarted since the last update.
+
+The preview also says whether the conversation is the newest of its project, and shows Claude's own recap and the last prompt, so you can tell at a glance that a row holds the conversation you expect.
+
+**Restore map age.** If you use [claude-tmux-continuity](https://github.com/dohgren78/claude-tmux-continuity), the header shows how old its session map is (`restore map saved 3m ago`). Past 30 minutes it turns red (`restore map 9h old`): a restore after a crash would then bring sessions back in the state they had at that save. `CLAUDE_DASH_SNAPSHOT` overrides the file, `CLAUDE_DASH_SNAPSHOT_STALE` the limit in seconds.
 
 ## Daemon-aware merge
 
@@ -115,11 +124,13 @@ It reports the detected Claude Code version (and the version the assumptions wer
 - **Live sessions** come from `~/.claude/sessions/<pid>.json` (`pid`, `status`, `waitingFor`, `cwd`, `sessionId`, `kind`, `jobId`, `updatedAt`). Dead PIDs are filtered out; `--bg-spare` processes are excluded.
 - **tty → pane** mapping is resolved at query time by joining `ps -o tty= -p <pid>` against `tmux list-panes -a` — no stale cache.
 - **Model & context** are parsed from the session transcript (`~/.claude/projects/<slug>/<jobId-or-sessionId>*.jsonl`), from the last main-chain token-usage record.
+- **Blocked rows** are tmux panes whose foreground program is `claude` (or a bare version number, the native build's process name) on a tty that no live session file claims.
+- **`older chat`** compares the last message time before the session's `startedAt` across the transcripts of the project folder. A "newest" verdict is cached per session under `~/.cache/claude-dash/fresh/` and dropped when the session ends.
 - **Dormant (`z`) sessions** are the ones you slept with `x`, recorded in `~/.claude/.claude-dash-slept` (`sessionId` → tmux name → `cwd`). Resume targets the exact `sessionId`, reopening that precise conversation under its original name — not "the most recent one in the directory."
 
 ## Read-only
 
-The script never writes Claude session state and never touches tmux session-persistence tooling (resurrect / continuum / restore). The only mutations are the explicit `Enter` actions — **jump** (`select-window` / `select-pane` / `switch-client`) for a live row, or **resume** for a dormant row — `n` (opens a registry project after `Enter`, same spawn path as resume), `R` and `i` (open the chosen conversation in a tmux session, or jump to it if it is already running), `x`, which sleeps a live session by killing its tmux session (the conversation persists), and `X`, which rewrites only the dashboard's own slept list and never touches transcripts. `--doctor`, `--list`, `--preview`, and `--id-preview` are pure reads.
+The script never writes Claude session state and never touches tmux session-persistence tooling (resurrect / continuum / restore). The only mutations are the explicit `Enter` actions — **jump** (`select-window` / `select-pane` / `switch-client`) for a live row, or **resume** for a dormant row — `n` (opens a registry project after `Enter`, same spawn path as resume), `R` and `i` (open the chosen conversation in a tmux session, or jump to it if it is already running), `x`, which sleeps a live session by killing its tmux session (the conversation persists), `L`, which replaces the `claude` process of an idle pane with one that resumes the newer conversation, and `X`, which rewrites only the dashboard's own slept list and never touches transcripts. `--doctor`, `--list`, `--preview`, and `--id-preview` are pure reads.
 
 ## Compatibility & assumptions
 

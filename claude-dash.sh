@@ -26,6 +26,16 @@ REMOTES_FILE="${CLAUDE_DASH_REMOTES:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-da
 REMOTE_CACHE="${CLAUDE_DASH_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-dash}"
 REMOTE_STALE="${CLAUDE_DASH_REMOTE_STALE:-45}"
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+# Pane-to-conversation map that claude-tmux-continuity saves for the restore after
+# a reboot. Only its age is read, for the header. Older than SNAPSHOT_STALE seconds
+# means a restore would bring back an old state.
+SNAPSHOT_FILE="${CLAUDE_DASH_SNAPSHOT:-$HOME/.claude/tmux-claude-sessions.tsv}"
+SNAPSHOT_STALE="${CLAUDE_DASH_SNAPSHOT_STALE:-1800}"
+# One empty file per live session whose conversation was checked and found to be
+# the newest of its project (see fresh_check).
+FRESH_CACHE="$REMOTE_CACHE/fresh"
+# claude binary for the L bind. tmux popups run with a bare PATH.
+CLAUDE_BIN="${CLAUDE_DASH_CLAUDE:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
 
 # ── palette (hoisted for future theming; blue/amber family, NOT a re-theme) ──
 
@@ -85,11 +95,12 @@ status_icon() {
   if [ -n "${CLAUDE_DASH_ASCII:-}" ]; then
     case "$1" in
       waiting) echo '?' ;; busy) echo '>' ;; shell) echo '&' ;;
-      idle) echo '.' ;; dormant) echo 'z' ;; new) echo '+' ;; *) echo '?' ;;
+      idle) echo '.' ;; dormant) echo 'z' ;; new) echo '+' ;; blocked) echo '!' ;; *) echo '?' ;;
     esac
     return
   fi
   case "$1" in
+    blocked) printf '\xef\x81\xb1\n' ;;  # nf-fa-exclamation_triangle (U+F071)
     waiting) echo '' ;;  # nf-fa-hourglass, was ASCII "?"
     busy)    echo '' ;;  # nf-fa-play, was ASCII ">"
     shell)   echo '' ;;  # nf-fa-terminal, was ASCII "&"
@@ -162,7 +173,7 @@ context_pct() {
   local tf model total window pct
   tf=$(transcript_file "$cwd" "$sid")
   if [[ -z "$tf" || ! -f "$tf" ]]; then
-    printf '%s\t%s\n' "-" ""
+    printf '%s\t%s\t%s\n' "-" "unknown" "0"
     return 0
   fi
   # Main-chain-only (skips isSidechain subagent lines; same filter as
@@ -171,13 +182,19 @@ context_pct() {
   # Context occupancy = prompt tokens (input + cache read + cache creation).
   # output_tokens is the generated reply, not window occupancy at request time.
   # No usage line -> model/total empty -> the guard below prints "-", same as before.
-  IFS=$'\t' read -r model total < <(tail -r "$tf" 2>/dev/null | jq -Rr '
+  # Third value: when that reply was written (epoch, 0 if unknown). It is the last
+  # real activity. The file's mtime is not: resuming a conversation appends
+  # bookkeeping lines, so every restored session would read as active just now.
+  local last_ts
+  IFS=$'\t' read -r model total last_ts < <(tail -r "$tf" 2>/dev/null | jq -Rr '
     fromjson? | select((.message.usage != null) and (.isSidechain != true))
-    | [ (.message.model // "unknown"),
-        (.message.usage | ((.input_tokens//0)+(.cache_read_input_tokens//0)+(.cache_creation_input_tokens//0))) ]
+    | [ (.message.model // "unknown" | if . == "" then "unknown" else . end),
+        (.message.usage | ((.input_tokens//0)+(.cache_read_input_tokens//0)+(.cache_creation_input_tokens//0))),
+        ((.timestamp // "") | (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0)) ]
     | @tsv' 2>/dev/null | head -1)
+  [[ "$last_ts" =~ ^[0-9]+$ ]] || last_ts=0
   if [[ -z "$total" || ! "$total" =~ ^[0-9]+$ ]]; then
-    printf '%s\t%s\n' "-" "$model"
+    printf '%s\t%s\t%s\n' "-" "${model:-unknown}" "0"
     return 0
   fi
   # The transcript records no context-window size, so infer it from the model.
@@ -192,7 +209,71 @@ context_pct() {
   fi
   pct=$(( total * 100 / window ))
   (( pct > 99 )) && pct=99
-  printf '%s\t%s\n' "${pct}%" "$model"
+  printf '%s\t%s\t%s\n' "${pct}%" "$model" "$last_ts"
+}
+
+# last_before <transcript> <iso-utc>: newest timestamp in the transcript that is
+# earlier than the given time, as YYYY-MM-DDTHH:MM:SS, or nothing.
+last_before() {
+  grep -o '"timestamp":"[^"]*"' "$1" 2>/dev/null | cut -c14-32 \
+    | awk -v t="$2" '$0 < t && $0 > l { l = $0 } END { if (l != "") print l }' || true
+}
+
+# iso_epoch <YYYY-MM-DDTHH:MM:SS (UTC)>: epoch seconds, 0 if it does not parse.
+iso_epoch() {
+  date -j -u -f '%Y-%m-%dT%H:%M:%S' "$1" +%s 2>/dev/null || date -u -d "${1}Z" +%s 2>/dev/null || echo 0
+}
+
+# fresh_check <pid> <sid> <cwd> <startedAt-ms>: was this conversation the newest
+# of its project when the session started? Sets FRESH (a variable, not output:
+# this runs once per row and a subshell costs more than the check) to "OK" when
+# it was, "-" when that cannot be told, and "STALE|<sid>|<epoch>" when another interactive
+# conversation of the same project had later activity before the session started,
+# which is what a restore from an old session map looks like. Conversations that
+# are live elsewhere, that you parked with x or left with L (all in FRESH_SKIP),
+# or that a headless run (claude -p) wrote do not count. A "newest" verdict cannot change while the
+# session lives, so it is cached in FRESH_CACHE; a stale one is checked again on
+# every open, because the newer conversation may have become live since.
+fresh_check() {
+  local pid="$1" sid="$2" cwd="$3" started="$4"
+  local key dir tf t_iso mine mine_epoch o osid omt olast best="" best_sid=""
+  if [[ ! "$started" =~ ^[0-9]+$ || "$started" == 0 || ! "$sid" =~ ^$UUID_RE$ || ! "$pid" =~ ^[0-9]+$ ]]; then
+    FRESH="-"; return 0
+  fi
+  key="$FRESH_CACHE/$pid.$sid.$started"
+  if [[ -e "$key" ]]; then FRESH="OK"; return 0; fi
+  dir="$PROJECTS_DIR/${cwd//\//-}"; tf="$dir/$sid.jsonl"
+  if [[ ! -f "$tf" ]]; then FRESH="-"; return 0; fi
+  t_iso=$(date -u -r "$(( started / 1000 ))" +%Y-%m-%dT%H:%M:%S 2>/dev/null \
+          || date -u -d "@$(( started / 1000 ))" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)
+  if [[ -z "$t_iso" ]]; then FRESH="-"; return 0; fi
+  # Nothing before the start: the conversation began in this session.
+  mine=$(last_before "$tf" "$t_iso")
+  if [[ -n "$mine" ]]; then
+    mine_epoch=$(iso_epoch "$mine")
+    # Also skip a conversation named on the command line of a claude that has not
+    # registered a session yet (one stopped at a trust prompt after a restore).
+    local skip="${FRESH_SKIP:-|}" a
+    while read -r a; do
+      [[ -n "$a" ]] && skip="${skip}${a: -36}|"
+    done < <(ps -Ao command= 2>/dev/null | grep -oE -- "--resume[= ]+$UUID_RE" || true)
+    while read -r omt o; do
+      [[ "$omt" =~ ^[0-9]+$ && -n "$o" ]] || continue
+      (( omt > mine_epoch )) || continue          # last written before mine: cannot be newer
+      osid="${o##*/}"; osid="${osid%.jsonl}"
+      [[ "$osid" == "$sid" ]] && continue
+      [[ "$skip" == *"|${osid}|"* ]] && continue
+      grep -q -m1 '"entrypoint":"cli"' "$o" 2>/dev/null || continue
+      olast=$(last_before "$o" "$t_iso")
+      if [[ -n "$olast" && "$olast" > "$mine" && "$olast" > "$best" ]]; then best="$olast"; best_sid="$osid"; fi
+    done < <(stat -f '%m %N' "$dir"/*.jsonl 2>/dev/null || stat -c '%Y %n' "$dir"/*.jsonl 2>/dev/null || true)
+  fi
+  if [[ -n "$best_sid" ]]; then
+    FRESH="STALE|${best_sid}|$(iso_epoch "$best")"
+  else
+    { mkdir -p "$FRESH_CACHE" && : > "$key"; } 2>/dev/null || true
+    FRESH="OK"
+  fi
 }
 
 # Mtime of transcript jsonl in epoch seconds (fall back to 0).
@@ -213,6 +294,21 @@ transcript_mtime() {
 pane_lookup() {
   local tty="$1" mapfile="$2"
   awk -F'|' -v key="$tty" '$1==key {print $2"|"$3"|"$4; exit}' "$mapfile"
+}
+
+# blocked_reason <tmux-target>: what a claude pane with no session is waiting on,
+# read off its screen. A short word for the LAST column; the preview shows the
+# screen itself, so an unknown prompt is still readable there.
+blocked_reason() {
+  local scr
+  scr=$(tmux capture-pane -p -t "$1" 2>/dev/null || true)
+  case "$scr" in
+    *"Trust this folder"*|*"trust the files in this folder"*) echo "trust prompt" ;;
+    *"Select login method"*)                                  echo "login" ;;
+    *"Bypass Permissions mode"*)                              echo "confirm mode" ;;
+    *"Resume Session"*)                                       echo "resume picker" ;;
+    *)                                                        echo "no session" ;;
+  esac
 }
 
 # bg_instance: given a bg job's jobId (jq `.jobId` from the session json —
@@ -244,6 +340,9 @@ bg_instance() {
 build_row() {
   local sid="$1" cwd="$2" pid="$3" sess_status="$4" waiting_for="$5" updated_at="$6" tmux_target="$7" jump_target="$8"
   local xscript_id="${9:-$sid}"
+  # Optional: the session's claude version and its startedAt (epoch ms), both
+  # from the session json. They feed the notes after the LAST column and field 14.
+  local sess_version="${10:--}" started_at="${11:-0}"
 
   # Status glyph (Nerd Font icon via status_icon, single source of truth) +
   # sort key + color. rowcolor tints the WHOLE display row (D-ROWCOLOR):
@@ -261,14 +360,19 @@ build_row() {
   local glyph_disp="${gcolor}${glyph}"$'\033[0m'
 
   # Context % + model label
-  local ctx_pct model_id model_lbl
-  IFS=$'\t' read -r ctx_pct model_id < <(context_pct "$cwd" "$xscript_id" || true)
+  local ctx_pct model_id model_lbl last_ts
+  IFS=$'\t' read -r ctx_pct model_id last_ts < <(context_pct "$cwd" "$xscript_id" || true)
   ctx_pct="${ctx_pct:--}"
   model_lbl=$(model_label "$model_id")
 
-  # Last activity: prefer transcript mtime, fall back to updatedAt epoch ms
+  # Last activity: the last reply in the transcript, then the transcript mtime
+  # (no reply yet), then updatedAt epoch ms.
   local tmtime act_epoch act_str
-  tmtime=$(transcript_mtime "$cwd" "$xscript_id" || true)
+  if [[ "${last_ts:-0}" =~ ^[0-9]+$ && "${last_ts:-0}" != 0 ]]; then
+    tmtime="$last_ts"
+  else
+    tmtime=$(transcript_mtime "$cwd" "$xscript_id" || true)
+  fi
   tmtime="${tmtime:-0}"
   if [[ "$tmtime" != "0" ]]; then
     act_epoch="$tmtime"
@@ -304,12 +408,25 @@ build_row() {
   gauge_tok=$(ctx_gauge "$ctx_pct")
   local disp_colored="${rowcolor}${disp}${C_RESET}"
 
+  # Notes after the LAST column, the only one that is not padded. "older chat":
+  # a newer conversation of this project existed when the session started (L
+  # switches to it). "v<n>": the session runs another claude build than the one
+  # installed, so it has not been restarted since the update.
+  local fresh notes="" FRESH="-"
+  fresh_check "$pid" "$sid" "$cwd" "$started_at" || true
+  fresh="${FRESH:--}"
+  [[ "$fresh" == STALE\|* ]] && notes="${notes}  ${C_BUSY}older chat${C_RESET}"
+  if [[ -n "${INSTALLED_VER:-}" && "$sess_version" != "-" && "$sess_version" != "$INSTALLED_VER" ]]; then
+    notes="${notes}  ${C_DIM}v${sess_version}${C_RESET}"
+  fi
+
   # Data fields 1-12 (sort/jump/preview, unchanged) + display field 13.
-  # field 13 = "<glyph_disp> <gauge_tok> <rowcolor><disp><reset>" — added a
+  # field 13 = "<glyph_disp> <gauge_tok> <rowcolor><disp><reset><notes>" — added a
   # space between gauge_tok and disp (was cramped as "▁14%"; now "▁ 14%").
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s %s %s\n' \
+  # Field 14 (live rows only) = fresh_check's verdict: OK, -, or STALE|<sid>|<epoch>.
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s %s %s\t%s\n' \
     "$glyph_disp" "$ctx_pct" "$proj" "$tmux_target" "$act_str" "$sortkey" \
-    "$jump_target" "$waiting_for" "$pid" "$cwd" "$sid" "$act_epoch" "$glyph_disp" "$gauge_tok" "$disp_colored"
+    "$jump_target" "$waiting_for" "$pid" "$cwd" "$sid" "$act_epoch" "$glyph_disp" "$gauge_tok" "${disp_colored}${notes}" "$fresh"
 }
 
 # ── build tty→pane map ───────────────────────────────────────────────────────
@@ -403,7 +520,9 @@ enumerate_sessions() {
     [[ -f "$f" ]] || continue
     # Parse all fields in one jq call, including daemon `kind` (defaults to
     # "interactive" for pre-daemon session json that predates this field).
-    fields=$(jq -r '[.pid//"", (.status//"idle"), (.waitingFor//"-"), (.cwd//""), (.sessionId//""), (.updatedAt//0), (.kind // "interactive"), (.entrypoint // "cli"), (.jobId // "")] | @tsv' "$f" 2>/dev/null) || continue
+    # jobId stays LAST: it is the one field that may be empty (see the note on
+    # empty tab fields below), and a trailing empty field is harmless.
+    fields=$(jq -r '[.pid//"", (.status//"idle"), (.waitingFor//"-"), (.cwd//""), (.sessionId//""), (.updatedAt//0), (.kind // "interactive"), (.entrypoint // "cli"), (.version // "-" | tostring | if . == "" then "-" else . end), (.startedAt // 0 | tonumber? // 0), (.jobId // "")] | @tsv' "$f" 2>/dev/null) || continue
     fpid="${fields%%$'\t'*}"
     [[ -z "$fpid" ]] && continue
     S_FIELDS+=("$fields")
@@ -422,9 +541,35 @@ enumerate_sessions() {
     done < "$TTY_MAP_FILE"
   fi
 
+  # Installed claude build, read off the launcher symlink (native installer:
+  # ~/.local/bin/claude -> .../versions/<n>). Empty when it cannot be told, and
+  # then no row gets a version note.
+  INSTALLED_VER=""
+  if [[ -L "$CLAUDE_BIN" ]]; then
+    INSTALLED_VER=$(readlink "$CLAUDE_BIN" 2>/dev/null || true)
+    INSTALLED_VER="${INSTALLED_VER##*/}"
+    [[ "$INSTALLED_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || INSTALLED_VER=""
+  fi
+
+  # FRESH_SKIP: conversations fresh_check must not report as "the newer one":
+  # parked with x, left on purpose with L, or live in another session (added in
+  # the loop below).
+  FRESH_SKIP="|"
+  local live_ttys="|" _ns _l
+  if [[ -f "$NAMES_FILE" ]]; then
+    while IFS=$'\t' read -r _ns _l; do
+      [[ -n "$_ns" ]] && FRESH_SKIP="${FRESH_SKIP}${_ns}|"
+    done < "$NAMES_FILE"
+  fi
+  if [[ -f "$FRESH_CACHE/left-behind" ]]; then
+    while read -r _ns; do
+      [[ -n "$_ns" ]] && FRESH_SKIP="${FRESH_SKIP}${_ns}|"
+    done < "$FRESH_CACHE/left-behind"
+  fi
+
   for (( si=0; si<${#S_FIELDS[@]}; si++ )); do
-    local pid sess_status waiting_for cwd sid updated_at kind entrypoint jobid
-    IFS=$'\t' read -r pid sess_status waiting_for cwd sid updated_at kind entrypoint jobid <<< "${S_FIELDS[$si]}"
+    local pid sess_status waiting_for cwd sid updated_at kind entrypoint sver started jobid
+    IFS=$'\t' read -r pid sess_status waiting_for cwd sid updated_at kind entrypoint sver started jobid <<< "${S_FIELDS[$si]}"
 
     # Dead-pid filter — stale files persist after pid dies
     pi=-1
@@ -433,6 +578,8 @@ enumerate_sessions() {
     done
     (( pi < 0 )) && continue
     live_sids="${live_sids}${sid}"$'\n'
+    FRESH_SKIP="${FRESH_SKIP}${sid}|"
+    _l="${P_TTY[$pi]}"; live_ttys="${live_ttys}${_l##*/}|"
     # Sessions run by the Claude Desktop app get an "(app)" tag in build_row.
     [[ "$entrypoint" == "claude-desktop" ]] && app_pids="${app_pids}|${pid}|"
 
@@ -485,8 +632,8 @@ enumerate_sessions() {
     # placeholder for "no value" (see tmux_target/jump_target above).
     instance="${instance:--}"
 
-    records+=("$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
-      "$kind" "$sid" "$pid" "$cwd" "$instance" "$sess_status" "$waiting_for" "$updated_at" "$tmux_target" "$jump_target" "$jobid")")
+    records+=("$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+      "$kind" "$sid" "$pid" "$cwd" "$instance" "$sess_status" "$waiting_for" "$updated_at" "$tmux_target" "$jump_target" "${sver:--}" "${started:-0}" "$jobid")")
   done
 
   # DAEMON-MERGE: correlate bg jobs with interactive clients into ONE logical
@@ -495,13 +642,14 @@ enumerate_sessions() {
   # tab-record once into parallel indexed arrays, then correlate by linear
   # scan. The fleet this runs against is a handful of sessions, so O(n^2) is
   # cheap and keeps this bash-3.2-safe without reaching for `declare -A`.
-  local -a R_KIND=() R_SID=() R_PID=() R_CWD=() R_INSTANCE=() R_STATUS=() R_WAITING=() R_UPDATED=() R_TMUX=() R_JUMP=() R_JOBID=()
-  local rec rk rsid rpid rcwd rinstance rstatus rwaiting rupdated rtmux rjump rjobid
+  local -a R_KIND=() R_SID=() R_PID=() R_CWD=() R_INSTANCE=() R_STATUS=() R_WAITING=() R_UPDATED=() R_TMUX=() R_JUMP=() R_JOBID=() R_VER=() R_STARTED=()
+  local rec rk rsid rpid rcwd rinstance rstatus rwaiting rupdated rtmux rjump rver rstarted rjobid
   for rec in ${records[@]+"${records[@]}"}; do
-    IFS=$'\t' read -r rk rsid rpid rcwd rinstance rstatus rwaiting rupdated rtmux rjump rjobid <<< "$rec"
+    IFS=$'\t' read -r rk rsid rpid rcwd rinstance rstatus rwaiting rupdated rtmux rjump rver rstarted rjobid <<< "$rec"
     R_KIND+=("$rk"); R_SID+=("$rsid"); R_PID+=("$rpid"); R_CWD+=("$rcwd")
     R_INSTANCE+=("$rinstance"); R_STATUS+=("$rstatus"); R_WAITING+=("$rwaiting")
     R_UPDATED+=("$rupdated"); R_TMUX+=("$rtmux"); R_JUMP+=("$rjump"); R_JOBID+=("$rjobid")
+    R_VER+=("$rver"); R_STARTED+=("$rstarted")
   done
 
   local n=${#R_KIND[@]}
@@ -535,7 +683,7 @@ enumerate_sessions() {
       # there, since only the interactive client has a controlling tty).
       row=$(build_row "${R_SID[$bi]}" "${R_CWD[$bi]}" "${R_PID[$bi]}" "${R_STATUS[$bi]}" \
                        "${R_WAITING[$bi]}" "${R_UPDATED[$bi]}" "${R_TMUX[$match_ij]}" "${R_JUMP[$match_ij]}" \
-                       "${R_JOBID[$bi]}")
+                       "${R_JOBID[$bi]}" "${R_VER[$bi]}" "${R_STARTED[$bi]}")
       consumed_interactive="${consumed_interactive}${match_ij}|"
     else
       # DEGRADATION MARKERS: the MERGE condition failed. Distinguish three
@@ -572,7 +720,7 @@ enumerate_sessions() {
       fi
       row=$(build_row "${R_SID[$bi]}" "${R_CWD[$bi]}" "${R_PID[$bi]}" "${R_STATUS[$bi]}" \
                        "${R_WAITING[$bi]}" "${R_UPDATED[$bi]}" "$target" "-" \
-                       "${R_JOBID[$bi]}")
+                       "${R_JOBID[$bi]}" "${R_VER[$bi]}" "${R_STARTED[$bi]}")
     fi
     rows="${rows}${row}
 "
@@ -584,10 +732,39 @@ enumerate_sessions() {
     [[ "${R_KIND[$ij]}" == "interactive" ]] || continue
     case "$consumed_interactive" in *"|${ij}|"*) continue ;; esac
     row=$(build_row "${R_SID[$ij]}" "${R_CWD[$ij]}" "${R_PID[$ij]}" "${R_STATUS[$ij]}" \
-                     "${R_WAITING[$ij]}" "${R_UPDATED[$ij]}" "${R_TMUX[$ij]}" "${R_JUMP[$ij]}")
+                     "${R_WAITING[$ij]}" "${R_UPDATED[$ij]}" "${R_TMUX[$ij]}" "${R_JUMP[$ij]}" \
+                     "${R_SID[$ij]}" "${R_VER[$ij]}" "${R_STARTED[$ij]}")
     rows="${rows}${row}
 "
   done
+
+  # Drop "newest" verdicts of sessions that are gone (file name: pid.sid.startedAt).
+  local _ff _fp live_pids="|"
+  for _fp in ${P_PID[@]+"${P_PID[@]}"}; do live_pids="${live_pids}${_fp}|"; done
+  for _ff in "$FRESH_CACHE"/*.*.*; do
+    _fp="${_ff##*/}"; _fp="${_fp%%.*}"
+    [[ "$live_pids" == *"|${_fp}|"* ]] || rm -f "$_ff" 2>/dev/null || true
+  done
+
+  # BLOCKED: a tmux pane whose foreground program is claude, on a tty that no
+  # live session json claims. claude writes that json only once the session is
+  # up, so this is a claude stopped at a prompt before it: "Trust this folder?"
+  # after a restore, a login, the --resume picker. Without a row it would just be
+  # missing from the list. Sorts above everything (sortkey -1); Enter jumps there.
+  if [[ -s "$TTY_MAP_FILE" ]]; then
+    local bk bs bw bp bpath bcmd breason bglyph bgauge bdisp
+    bgauge=$(ctx_gauge "-")
+    bglyph="${C_WAIT}$(status_icon blocked)${C_RESET}"
+    while IFS='|' read -r bk bs bw bp bpath bcmd; do
+      # The native build's process name is its version number, e.g. 2.1.353.
+      [[ "$bcmd" == claude || "$bcmd" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+      [[ "$live_ttys" == *"|${bk}|"* ]] && continue
+      breason=$(blocked_reason "$bs:$bw.$bp")
+      printf -v bdisp '%-4s %-10.10s │ %-20.20s │ %-20.20s │ %-4s' "-" "blocked" "${bpath##*/}" "$bs:$bw.$bp" "$breason"
+      rows="${rows}${bglyph}	-	${bpath##*/}	${bs}:${bw}.${bp}	${breason}	-1	${bs}|${bw}|${bp}	${breason}	-	${bpath}	-	${_NOW}	${bglyph} ${bgauge} ${C_WAIT_ROW}${bdisp}${C_RESET}	BLOCKED
+"
+    done < "$TTY_MAP_FILE"
+  fi
 
   # Dormant (resumable) = sessions YOU slept via x (recorded in NAMES_FILE) that
   # aren't currently live. Not a scan of every old transcript — just your parked
@@ -777,12 +954,29 @@ preview_session() {
     printf 'remote session %s\nrunner %s, last activity %s\nEnter attaches in a new tmux window.\n' "$proj" "$target" "$lastact"
     return 0
   fi
+  local fresh
+  fresh=$(printf '%s' "$line" | cut -f14)
+
+  # Blocked row: no session to describe, so show what the pane is showing.
+  if [[ "$fresh" == BLOCKED ]]; then
+    echo "Status:     ${C_WAIT}$(status_icon blocked) blocked: ${waiting}${C_RESET}"
+    echo "Pane:       $target"
+    echo "CWD:        $cwd"
+    echo
+    echo "claude runs in this pane but has not started a session."
+    echo "It is waiting on the prompt below."
+    echo "Enter jumps there. x closes the tmux session."
+    echo "── pane ──"
+    tmux capture-pane -p -t "$target" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -20 || true
+    return 0
+  fi
 
   # status_color matches the row's status hue (D-PREVIEW: color-matched Status
   # line). glyph_plain uses the same status_icon() source of truth as the
   # list row, so the preview Status line mirrors the list icon exactly.
   local status_word glyph_plain status_color
   case "$sortkey" in
+    -1) status_word="blocked" ; glyph_plain=$(status_icon blocked) ; status_color="$C_WAIT" ;;
     0) status_word="waiting" ; glyph_plain=$(status_icon waiting) ; status_color="$C_WAIT"  ;;
     1) status_word="busy"    ; glyph_plain=$(status_icon busy)    ; status_color="$C_BUSY"  ;;
     2) status_word="bg-shell (live, has a background shell)" ; glyph_plain=$(status_icon shell) ; status_color="$C_SHELL" ;;
@@ -836,6 +1030,30 @@ preview_session() {
   echo "LastAct:    $lastact"
   echo "CWD:        $cwd"
   echo "PID:        $pid"
+  local sver=""
+  [[ -f "$SESSIONS_DIR/$pid.json" ]] && sver=$(jq -r '.version // empty' "$SESSIONS_DIR/$pid.json" 2>/dev/null || true)
+  [[ -n "$sver" ]] && echo "Version:    $sver"
+  echo "$rule"
+
+  # Is this the conversation you expect? Field 14 is fresh_check's verdict; the
+  # recap and the last prompt are what claude itself recorded in the transcript.
+  if [[ "$fresh" == STALE\|* ]]; then
+    local n_sid n_epoch n_when
+    IFS='|' read -r _ n_sid n_epoch <<< "$fresh"
+    n_when=$(date -r "$n_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$n_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "?")
+    echo "${C_BUSY}Newest:     no. This project has a newer conversation:${C_RESET}"
+    echo "            ${n_sid:0:8}, last active $n_when"
+    echo "            L switches this pane to it."
+  elif [[ "$fresh" == OK ]]; then
+    echo "Newest:     yes"
+  fi
+  if [[ -f "$tf" ]]; then
+    local recap asked
+    recap=$(grep '"subtype":"away_summary"' "$tf" 2>/dev/null | tail -1 | jq -r '.content // empty' 2>/dev/null | tr '\n' ' ' | cut -c1-400 || true)
+    asked=$(grep '"type":"last-prompt"' "$tf" 2>/dev/null | tail -1 | jq -r '.lastPrompt // empty' 2>/dev/null | tr '\n' ' ' | cut -c1-200 || true)
+    [[ -n "$recap" ]] && echo "Recap:      $recap"
+    [[ -n "$asked" ]] && echo "Asked:      $asked"
+  fi
   echo "$rule"
 
   if [[ -f "$tf" ]]; then
@@ -881,6 +1099,8 @@ kill_session() {
     # Record sessionId -> tmux name -> cwd: the dormant 'z' list is built from this.
     sid=$(printf '%s' "$line" | cut -f11)
     cwd=$(printf '%s' "$line" | cut -f10)
+    # Blocked row: claude never got as far as a session, so nothing to park.
+    if [[ "$sid" == "-" ]]; then printf ' closed: %s ' "$sess"; return 0; fi
     # claude writes the transcript on the first message; a session that never
     # had one has nothing to resume, so it gets no dormant row.
     if [[ -n "$sid" && ! -f "$PROJECTS_DIR/${cwd//\//-}/$sid.jsonl" ]]; then
@@ -1123,6 +1343,21 @@ build_header() {
   GROUP_VIS+=("$(status_icon idle) idle");      GROUP_REND+=("${C_IDLE}$(status_icon idle)${C_RESET} idle")
   GROUP_VIS+=("$(status_icon dormant) resume"); GROUP_REND+=("${C_DIM}$(status_icon dormant)${C_RESET} resume")
   GROUP_VIS+=("(app) Claude Desktop app");      GROUP_REND+=("${C_DIM}(app)${C_RESET} Claude Desktop app")
+  GROUP_VIS+=("$(status_icon blocked) blocked"); GROUP_REND+=("${C_WAIT}$(status_icon blocked)${C_RESET} blocked")
+  # Age of the session map a restore after a reboot would use (written by
+  # claude-tmux-continuity). Shown only when that file exists.
+  if [[ -f "$SNAPSHOT_FILE" ]]; then
+    local smt sage snow
+    smt=$(stat -f %m "$SNAPSHOT_FILE" 2>/dev/null || stat -c %Y "$SNAPSHOT_FILE" 2>/dev/null || echo "")
+    if [[ "$smt" =~ ^[0-9]+$ ]]; then
+      snow=$(date +%s); sage=$(_NOW=$snow elapsed_human "$smt")
+      if (( snow - smt > SNAPSHOT_STALE )); then
+        GROUP_VIS+=("restore map ${sage} old");      GROUP_REND+=("${C_WAIT}restore map ${sage} old${C_RESET}")
+      else
+        GROUP_VIS+=("restore map saved ${sage} ago"); GROUP_REND+=("${C_DIM}restore map saved ${sage} ago${C_RESET}")
+      fi
+    fi
+  fi
   local icon_lines
   icon_lines=$(pack_groups)
 
@@ -1137,6 +1372,7 @@ build_header() {
   GROUP_VIS+=("x sleep");       GROUP_REND+=("${C_DIM}x sleep${C_RESET}")
   GROUP_VIS+=("X forget");      GROUP_REND+=("${C_DIM}X forget${C_RESET}")
   GROUP_VIS+=("R past chats");  GROUP_REND+=("${C_DIM}R past chats${C_RESET}")
+  GROUP_VIS+=("L newest chat"); GROUP_REND+=("${C_DIM}L newest chat${C_RESET}")
   GROUP_VIS+=("i by id");       GROUP_REND+=("${C_DIM}i by id${C_RESET}")
   GROUP_VIS+=("r refresh");     GROUP_REND+=("${C_DIM}r refresh${C_RESET}")
   GROUP_VIS+=("⏎ jump/resume"); GROUP_REND+=("${C_DIM}⏎ jump/resume${C_RESET}")
@@ -1148,8 +1384,8 @@ build_header() {
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
-export -f remote_rows elapsed_human ctx_gauge context_pct model_label mainchain_usage_line transcript_file transcript_mtime pane_lookup bg_instance build_row preview_session enumerate_sessions kill_session list_new_projects new_label names_lock names_unlock forget_session doctor_check build_header pack_groups
-export REMOTES_FILE REMOTE_CACHE REMOTE_STALE SESSIONS_DIR PROJECTS_DIR TTY_MAP_FILE NAMES_FILE NAMES_LOCK REGISTRY_FILE
+export -f remote_rows elapsed_human ctx_gauge context_pct last_before iso_epoch fresh_check blocked_reason status_icon model_label mainchain_usage_line transcript_file transcript_mtime pane_lookup bg_instance build_row preview_session enumerate_sessions kill_session list_new_projects new_label names_lock names_unlock forget_session doctor_check build_header pack_groups
+export REMOTES_FILE REMOTE_CACHE REMOTE_STALE SESSIONS_DIR PROJECTS_DIR TTY_MAP_FILE NAMES_FILE NAMES_LOCK REGISTRY_FILE SNAPSHOT_FILE SNAPSHOT_STALE FRESH_CACHE CLAUDE_BIN UUID_RE
 
 if [[ "${1:-}" == "--list" ]]; then
   if [[ "${2:-}" == "new" ]]; then list_new_projects; else enumerate_sessions "${2:-status}"; fi
@@ -1204,6 +1440,8 @@ build_header
 # to run the whole enumeration twice per open. Reload binds re-enumerate via --list.
 rows_initial=$(enumerate_sessions status) || true   # no sessions: the grep in the pipeline exits 1; still open the (empty) list
 live_count=$(printf '%s\n' "$rows_initial" | awk -F'\t' 'NF && $6!=5' | wc -l | tr -d ' ')
+blocked_count=$(printf '%s\n' "$rows_initial" | awk -F'\t' '$6==-1' | wc -l | tr -d ' ')
+blocked_label=""; [[ "$blocked_count" -gt 0 ]] && blocked_label=" · ${blocked_count} blocked"
 
 # fzf pipeline — Enter accepts and returns the selected line; jump happens
 # AFTER fzf exits / the popup closes (switch-client inside an open popup is flaky).
@@ -1217,7 +1455,7 @@ sel=$(
         --with-nth=13 \
         --nth=13 \
         --border=rounded \
-        --border-label=" claude-dash · ${live_count} sessions " \
+        --border-label=" claude-dash · ${live_count} sessions${blocked_label} " \
         --border-label-pos=2 \
         --color="fg:-1,bg:-1,hl:${HL},fg+:${FGP},bg+:${BGP},hl+:${HLP},header:${HDR},info:${INFO},pointer:${PTR},prompt:${PROMPT},border:${BORDER},label:${LABEL},gutter:-1" \
         --pointer='▶' \
@@ -1235,6 +1473,7 @@ sel=$(
         --bind "x:transform-border-label(\"$SCRIPT_PATH\" --kill {})+reload(\"$SCRIPT_PATH\" --list status)" \
         --bind "X:transform-border-label(\"$SCRIPT_PATH\" --forget {})+reload(\"$SCRIPT_PATH\" --list status)" \
         --bind "R:print(PICK)+accept" \
+        --bind "L:print(LATEST)+accept" \
         --bind "i:print(ID)+accept-or-print-query"
 ) || exit 0
 
@@ -1243,6 +1482,7 @@ sel=$(
 # R / i print PICK / ID before the row (see their binds).
 action=""
 if [[ "$sel" == PICK$'\n'* ]]; then action=pick; sel="${sel#PICK$'\n'}"; fi
+if [[ "$sel" == LATEST$'\n'* ]]; then action=latest; sel="${sel#LATEST$'\n'}"; fi
 if [[ "$sel" == ID$'\n'* || "$sel" == ID ]]; then action=id; sel="${sel#ID}"; sel="${sel#$'\n'}"; fi
 
 # A cancelled follow-up (exit 130: Esc in a picker or prompt) reopens the list
@@ -1292,6 +1532,44 @@ fi
 
 rm -f "$TTY_MAP_FILE"   # no reader left; the exec paths below skip the EXIT trap
 jump=$(printf '%s' "$sel" | cut -f7)
+
+# L -> switch the row's pane to the newer conversation fresh_check found, with
+# `tmux respawn-pane -k`, which replaces claude without closing the pane. Only
+# for an "older chat" row whose session is idle right now: a busy one would lose
+# the turn in flight. The conversation it leaves stays on disk (R lists it).
+if [[ "$action" == latest ]]; then
+  l_fresh=$(printf '%s' "$sel" | cut -f14)
+  l_pid=$(printf '%s' "$sel" | cut -f9)
+  l_cwd=$(printf '%s' "$sel" | cut -f10)
+  if [[ "$l_fresh" != STALE\|* ]]; then echo "This row already runs the newest conversation of its project."; back_to_list 1; fi
+  if [[ "$jump" == "-" || -z "$jump" ]]; then echo "No tmux pane to switch for this row."; back_to_list 1; fi
+  IFS='|' read -r _ l_sid l_epoch <<< "$l_fresh"
+  IFS='|' read -r l_sess l_win l_pane <<< "$jump"
+  [[ "$l_sid" =~ ^$UUID_RE$ ]] || { echo "bad session id on this row"; back_to_list 1; }
+  l_status=$(jq -r '.status // ""' "$SESSIONS_DIR/$l_pid.json" 2>/dev/null || true)
+  if [[ "$l_status" != idle ]]; then echo "$l_sess is ${l_status:-not idle} right now. Switch it when it is idle."; back_to_list 1; fi
+  [[ -x "$CLAUDE_BIN" ]] || { echo "claude not found at $CLAUDE_BIN (set CLAUDE_DASH_CLAUDE)"; back_to_list 1; }
+  l_when=$(date -r "$l_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$l_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "?")
+  l_cur=$(printf '%s' "$sel" | cut -f11)
+  printf '%s\n' "$l_sess runs an older conversation. A newer one (${l_sid:0:8}) was last active $l_when." \
+    "  y  switch this pane to the newer one" "  k  keep this one and stop flagging it" "  any other key cancels"
+  read -rsn1 l_ans || l_ans=""
+  mkdir -p "$FRESH_CACHE" 2>/dev/null || true
+  if [[ "$l_ans" == k || "$l_ans" == K ]]; then
+    l_started=$(jq -r '.startedAt // 0' "$SESSIONS_DIR/$l_pid.json" 2>/dev/null || echo 0)
+    : > "$FRESH_CACHE/$l_pid.$l_cur.$l_started" 2>/dev/null || true
+    back_to_list 130
+  fi
+  [[ "$l_ans" == y || "$l_ans" == Y ]] || back_to_list 130
+  # The conversation left behind must not be offered as "the newer one" next time.
+  [[ "$l_cur" =~ ^$UUID_RE$ ]] && printf '%s\n' "$l_cur" >> "$FRESH_CACHE/left-behind" 2>/dev/null
+  # Keep the permission flag the running session was started with.
+  l_flags=""
+  case "$(ps -ww -o command= -p "$l_pid" 2>/dev/null || true)" in *--dangerously-skip-permissions*) l_flags=" --dangerously-skip-permissions" ;; esac
+  printf -v l_cmd 'exec %q --resume %s%s' "$CLAUDE_BIN" "$l_sid" "$l_flags"
+  tmux respawn-pane -k -t "$l_sess:$l_win.$l_pane" -c "$l_cwd" "$l_cmd" || { echo "could not respawn $l_sess"; back_to_list 1; }
+  exec tmux switch-client -t "=$l_sess"
+fi
 
 # R → choose a past conversation of the selected row's project and open it in its
 # own tmux session. cproj (when on PATH) shows a picker scoped to that directory and
