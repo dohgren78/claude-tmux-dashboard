@@ -1567,7 +1567,9 @@ if [[ "$action" == latest ]]; then
   l_flags=""
   case "$(ps -ww -o command= -p "$l_pid" 2>/dev/null || true)" in *--dangerously-skip-permissions*) l_flags=" --dangerously-skip-permissions" ;; esac
   printf -v l_cmd 'exec %q --resume %s%s' "$CLAUDE_BIN" "$l_sid" "$l_flags"
-  tmux respawn-pane -k -t "$l_sess:$l_win.$l_pane" -c "$l_cwd" "$l_cmd" || { echo "could not respawn $l_sess"; back_to_list 1; }
+  # "=": exact session name; a bare one falls back to a prefix match and would replace
+  # claude in another session (a stale row whose session is gone, e.g. "api" -> "api-server").
+  tmux respawn-pane -k -t "=$l_sess:$l_win.$l_pane" -c "$l_cwd" "$l_cmd" || { echo "could not respawn $l_sess"; back_to_list 1; }
   exec tmux switch-client -t "=$l_sess"
 fi
 
