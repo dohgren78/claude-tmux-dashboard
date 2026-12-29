@@ -199,12 +199,13 @@ context_pct() {
   fi
   # The transcript records no context-window size, so infer it from the model.
   # Current-generation Claude models all have a 1M-token window natively (Opus
-  # 4.5-4.8, Sonnet 4.5/4.6/5, Fable/Mythos 5); only Haiku and legacy 3.x/2.x
-  # models are 200k. So default to 1M and treat 200k as the exception.
+  # 4.5-4.8, Sonnet 4.5/4.6/5, Fable/Mythos 5, and Haiku from 5.5 on); only Haiku
+  # 4.5 and legacy 3.x/2.x models are 200k. So default to 1M and treat 200k as
+  # the exception.
   # CLAUDE_DASH_200K_MODEL_RE overrides the 200k-model regex. The <=200k guard is
   # a safety net — a session over 200k tokens is by definition on a 1M window.
   window=1000000
-  if (( total <= 200000 )) && [[ "$model" =~ ${CLAUDE_DASH_200K_MODEL_RE:-haiku|claude-3|claude-2|claude-instant} ]]; then
+  if (( total <= 200000 )) && [[ "$model" =~ ${CLAUDE_DASH_200K_MODEL_RE:-haiku-4|claude-3|claude-2|claude-instant} ]]; then
     window=200000
   fi
   pct=$(( total * 100 / window ))
