@@ -161,8 +161,12 @@ transcript_file() {
     echo "$tf"
     return 0
   fi
-  cand=$(ls "$PROJECTS_DIR/$slug/$id"*.jsonl 2>/dev/null | head -1) || true
-  echo "${cand:-}"
+  # A glob loop, not `ls glob`: enumerate_sessions and doctor_check turn on
+  # nullglob, and with no match a bare `ls` would list the current directory.
+  for cand in "$PROJECTS_DIR/$slug/$id"*.jsonl; do
+    [[ -f "$cand" ]] && { echo "$cand"; return 0; }
+  done
+  echo ""
 }
 
 # Context % from transcript jsonl. Echoes "<pct>%<TAB><raw-model-id>" (model id
