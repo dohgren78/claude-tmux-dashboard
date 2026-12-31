@@ -849,7 +849,7 @@ list_new_projects() {
   gauge=$(ctx_gauge "-")
   while IFS=$'\t' read -r name path || [[ -n "$name" ]]; do
     [[ -n "$name" && -n "$path" ]] || continue
-    case "$name$path" in *"|"*|*$'\r'*) continue ;; esac
+    case "$name$path" in *"|"*|*$'\r'*|*$'\t'*) continue ;; esac   # a tab in the path would shift the row's fields
     case "$name" in *.*|*:*) continue ;; esac   # tmux parses . and : in targets, even with =
     [[ "$name" == -* ]] && continue
     [[ "$path" == /* ]] || continue
