@@ -454,7 +454,7 @@ fi
 # dim with its age.
 remote_rows() {
   [[ -f "$REMOTES_FILE" ]] || return 0
-  local rname _h _c _a cache mt now age stale label name created act att lastact sortkey disp out="" rcolor glyph rgauge
+  local rname _h _c _a cache mt now age stale label name created act att lastact sortkey disp out="" rcolor glyph rgauge dproj dtarget djob
   now=${_NOW:-$(date +%s)}
   rgauge=$(ctx_gauge "-")
   while IFS=$'\t' read -r rname _h _c _a || [[ -n "$rname" ]]; do
@@ -476,9 +476,20 @@ remote_rows() {
       else
         lastact=$(_NOW=$now elapsed_human "$act"); sortkey=3; rcolor=""
       fi
+      # <runner>_<project>_<job>: project in its own column, job next to the runner.
+      # A long job is cut in the middle, because its end is what tells two apart.
+      # Any other name is shown as it is. Fields 3, 4 and 7 keep the full name.
+      dproj="$name"; dtarget="${rname}:${label}"
+      if [[ "$name" == "${rname}"_?*_?* ]]; then
+        djob="${name##*_}"; dproj="${name#"${rname}"_}"; dproj="${dproj%_*}"
+        dtarget="$rname $djob"
+        if (( ${#dtarget} > 20 && ${#djob} > 7 )); then
+          dtarget="${dtarget:0:13}..${djob: -5}"
+        fi
+      fi
       # Same padded columns as local rows (CTX% MODEL │ PROJECT │ TARGET │ LAST);
       # a remote row has no ctx or model data, so those read "-".
-      printf -v disp '%-4s %-10.10s │ %-20.20s │ %-20.20s │ %-4s' "-" "-" "$name" "${rname}:${label}" "$lastact"
+      printf -v disp '%-4s %-10.10s │ %-20.20s │ %-20.20s │ %-4s' "-" "-" "$dproj" "$dtarget" "$lastact"
       glyph="${rcolor}${C_DIM}↗${C_RESET}"
       out="${out}${glyph}	-	${name}	(${rname}:${label})	${lastact}	${sortkey}	REMOTE|${rname}|${name}	-	-	-	-	${act}	${glyph} ${rgauge} ${rcolor}${disp}${C_RESET}
 "

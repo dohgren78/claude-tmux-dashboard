@@ -33,6 +33,13 @@ printf 'jobs\tbad name\t1\t2\t0\njobs\tshort\t1\t2\njobs\t$(x)\t1\t2\t0\njobs\tg
 n=$(list | awk -F'\t' '$7 ~ /^REMOTE/' | wc -l | tr -d ' ')
 [[ "$n" == 1 ]] && ok "invalid cache lines dropped" || bad "invalid cache lines dropped ($n)"
 
+# Columns: project and job apart, long job cut in the middle, other names untouched.
+printf 'jobs\tr1_my-proj_fix-a1b2\t1\t2\t0\njobs\tr1_my-proj_a-very-long-job-title-c3d4\t1\t2\t0\njobs\tr1_plain\t1\t2\t0\n' > "$C"
+cols() { list | awk -F'\t' -v j="REMOTE|r1|$1" '$7==j{print $13}' | awk -F' *│ *' '{print $2 "|" $3}'; }
+[[ "$(cols r1_my-proj_fix-a1b2)" == "my-proj|r1 fix-a1b2" ]] && ok "project and job in own columns" || bad "columns: $(cols r1_my-proj_fix-a1b2)"
+[[ "$(cols r1_my-proj_a-very-long-job-title-c3d4)" == "my-proj|r1 a-very-lon..-c3d4" ]] && ok "long job keeps its end" || bad "long job: $(cols r1_my-proj_a-very-long-job-title-c3d4)"
+[[ "$(cols r1_plain)" == "r1_plain|r1:jobs" ]] && ok "other names untouched" || bad "other name: $(cols r1_plain)"
+
 # Order: live local, remote, dormant - even when the remote row is the most recent.
 # The live local session is this test's own pid with an old updatedAt.
 printf '{"pid":%s,"status":"idle","cwd":"/w/zlive","sessionId":"aaaaaaaa-0000-4000-8000-000000000001","updatedAt":1600000000000,"kind":"interactive","entrypoint":"cli","startedAt":1600000000000}\n' "$$" > "$HOME/.claude/sessions/$$.json"
