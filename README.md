@@ -196,5 +196,6 @@ myrunner	myrunner	/path/to/session-list	/path/to/attach-tool
 - `list_command` runs on the host and prints one line per session: `label<TAB>name<TAB>created_epoch<TAB>activity_epoch<TAB>attached`.
 - `claude-dash-poll.sh` (run it from cron or a launchd/systemd timer every ~15 s) runs each list command over ssh with ControlMaster reuse, a 4 s connect timeout and a 20 s kill timer, then writes `~/.cache/claude-dash/remote-<name>.tsv` (override `CLAUDE_DASH_CACHE`). On failure the old file stays.
 - `claude-dash.sh` only reads that cache and never opens a network connection. A snapshot older than `CLAUDE_DASH_REMOTE_STALE` seconds (default 45) is shown dim with `stale <age>`.
+- Remote rows are a group of their own in every sort: below your local sessions, and above the dormant ones in the default status sort.
 - Enter on a remote row runs the attach program with the session name. Remote rows cannot be slept or forgotten.
 - Cache lines are treated as data: names are validated, epochs must be numeric, anything non-printable is dropped.

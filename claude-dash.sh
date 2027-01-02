@@ -807,9 +807,18 @@ enumerate_sessions() {
     project)  sortargs="-k3,3" ;;            # project name A-Z (field 3)
     *)        sortargs="-k6,6n -k12,12rn" ;; # status priority then recent (default)
   esac
-  rows="${rows}$(remote_rows)
-"
-  printf '%s' "$rows" | grep -v '^$' | sort -t$'\t' $sortargs
+  # Remote rows are one group of their own in every mode, so a batch of remote jobs
+  # never pushes local sessions down: after all local rows, except in status mode,
+  # where the dormant rows (sortkey 5) stay last.
+  local sorted remotes
+  sorted=$(printf '%s' "$rows" | grep -v '^$' | sort -t$'\t' $sortargs) || true
+  remotes=$(remote_rows | sort -t$'\t' $sortargs) || true
+  case "$mode" in
+    ctx|activity|project) printf '%s\n' "$sorted" "$remotes" ;;
+    *) printf '%s\n' "$sorted" | awk -F'\t' '$6!=5'
+       printf '%s\n' "$remotes"
+       printf '%s\n' "$sorted" | awk -F'\t' '$6==5' ;;
+  esac | grep -v '^$'
 }
 
 # ── slept-list lock ──────────────────────────────────────────────────────────
