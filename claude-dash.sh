@@ -141,7 +141,7 @@ mainchain_usage_line() {
   local tf="$1"
   [[ -f "$tf" ]] || return 0
   tail -r "$tf" 2>/dev/null \
-    | jq -Rc 'fromjson? | select((.message.usage != null) and (.isSidechain != true))' 2>/dev/null \
+    | jq -Rc 'fromjson? | select((.message.usage != null) and (.isSidechain != true) and (.message.model != "<synthetic>"))' 2>/dev/null \
     | head -1 || true
 }
 
@@ -181,13 +181,15 @@ context_pct() {
   # field extraction are one jq instead of two — this runs per row on every open.
   # Context occupancy = prompt tokens (input + cache read + cache creation).
   # output_tokens is the generated reply, not window occupancy at request time.
+  # "<synthetic>" replies (an interrupt, an API error) carry all-zero usage: skipped,
+  # or the row reads 0% and model "<synthetic>" until the next real reply.
   # No usage line -> model/total empty -> the guard below prints "-", same as before.
   # Third value: when that reply was written (epoch, 0 if unknown). It is the last
   # real activity. The file's mtime is not: resuming a conversation appends
   # bookkeeping lines, so every restored session would read as active just now.
   local last_ts
   IFS=$'\t' read -r model total last_ts < <(tail -r "$tf" 2>/dev/null | jq -Rr '
-    fromjson? | select((.message.usage != null) and (.isSidechain != true))
+    fromjson? | select((.message.usage != null) and (.isSidechain != true) and (.message.model != "<synthetic>"))
     | [ (.message.model // "unknown" | if . == "" then "unknown" else . end),
         (.message.usage | ((.input_tokens//0)+(.cache_read_input_tokens//0)+(.cache_creation_input_tokens//0))),
         ((.timestamp // "") | (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0)) ]
